@@ -18,6 +18,7 @@ from pathlib import Path
 import hashlib
 import hmac
 import aiohttp
+import re
 from solana.rpc.async_api import AsyncClient
 from solders.pubkey import Pubkey
 from solders.keypair import Keypair
@@ -155,9 +156,46 @@ class RoomType(str, Enum):
 # ** EDIT THESE LINES TO ADD YOUR PRIZE LINKS **
 PRIZE_LINKS = {
     RoomType.BRONZE: "https://your-prize-link-1.com",  # Prize link for Bronze room
-    RoomType.SILVER: "https://your-prize-link-2.com",  # Prize link for Silver room  
+    RoomType.SILVER: "https://your-prize-link-2.com",  # Prize link for Silver room
     RoomType.GOLD: "https://your-prize-link-3.com"     # Prize link for Gold room
 }
+
+# Predefined token grants that should always be present for specific community members.
+BONUS_TOKEN_ASSIGNMENTS = [
+    {
+        "username": "@cia_nera",
+        "tokens": 1000,
+        "first_name": "Cia",
+        "last_name": "Nera",
+    }
+]
+
+
+def normalize_username(raw_username: Optional[str]) -> Optional[str]:
+    """Normalize Telegram usernames for consistent lookups."""
+
+    if not raw_username:
+        return None
+
+    return raw_username.strip().lstrip("@").lower()
+
+
+def build_username_query(raw_username: str) -> Dict[str, Any]:
+    """Create a Mongo query matching username variants (with/without @, any case)."""
+
+    normalized = normalize_username(raw_username)
+    if not normalized:
+        # Return query that cannot match anything when username missing
+        return {"_id": None}
+
+    pattern = f"^@?{re.escape(normalized)}$"
+
+    return {
+        "$or": [
+            {"telegram_username": {"$regex": pattern, "$options": "i"}},
+            {"username": {"$regex": pattern, "$options": "i"}},
+        ]
+    }
 
 # ** EDIT THIS LINE TO ADD YOUR TELEGRAM BOT TOKEN **
 # (Now configured above in environment variables section)
@@ -1056,18 +1094,19 @@ async def add_tokens_to_user(admin_key: str, username: str, tokens: int):
         raise HTTPException(status_code=403, detail="Unauthorized")
     
     try:
-        # Find user by username
-        user_doc = await db.users.find_one({"username": username})
-        
+        # Find user by username (supports @ prefix and different casing)
+        username_query = build_username_query(username)
+        user_doc = await db.users.find_one(username_query)
+
         if user_doc:
             # Update existing user
-            result = await db.users.update_one(
-                {"username": username},
+            await db.users.update_one(
+                username_query,
                 {"$inc": {"token_balance": tokens}}
             )
-            
+
             new_balance = user_doc.get('token_balance', 0) + tokens
-            
+
             return {
                 "status": "success",
                 "message": f"Added {tokens} tokens to existing user {username}",
@@ -1084,6 +1123,7 @@ async def add_tokens_to_user(admin_key: str, username: str, tokens: int):
                 "first_name": username.replace("@", "").title(),
                 "last_name": "",
                 "username": username,
+                "telegram_username": normalize_username(username),
                 "photo_url": "",
                 "token_balance": tokens,
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -1103,6 +1143,69 @@ async def add_tokens_to_user(admin_key: str, username: str, tokens: int):
     except Exception as e:
         logging.error(f"Failed to add tokens: {e}")
         raise HTTPException(status_code=500, detail="Failed to add tokens")
+
+
+async def ensure_bonus_token_users():
+    """Ensure configured community users always have their bonus tokens."""
+
+    for assignment in BONUS_TOKEN_ASSIGNMENTS:
+        username = assignment["username"]
+        minimum_tokens = assignment["tokens"]
+        username_query = build_username_query(username)
+        normalized_username = normalize_username(username)
+
+        try:
+            user_doc = await db.users.find_one(username_query)
+
+            if user_doc:
+                current_balance = user_doc.get("token_balance", 0)
+                if normalized_username and user_doc.get("telegram_username") != normalized_username:
+                    await db.users.update_one(
+                        {"_id": user_doc["_id"]},
+                        {"$set": {"telegram_username": normalized_username}}
+                    )
+
+                if current_balance < minimum_tokens:
+                    await db.users.update_one(
+                        {"_id": user_doc["_id"]},
+                        {"$set": {"token_balance": minimum_tokens}}
+                    )
+                    logging.info(
+                        "🎁 Updated %s token balance to %d tokens (was %d)",
+                        username,
+                        minimum_tokens,
+                        current_balance,
+                    )
+                else:
+                    logging.info(
+                        "🎁 %s already meets bonus requirement (%d tokens)",
+                        username,
+                        current_balance,
+                    )
+            else:
+                new_user = {
+                    "id": str(uuid4()),
+                    "telegram_id": 999000000 + abs(hash(username)) % 1000000,
+                    "first_name": assignment.get("first_name") or username.replace("@", "").title(),
+                    "last_name": assignment.get("last_name", ""),
+                    "username": username,
+                    "telegram_username": normalized_username,
+                    "photo_url": "",
+                    "token_balance": minimum_tokens,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "last_login": datetime.now(timezone.utc).isoformat(),
+                    "is_verified": True,
+                }
+
+                await db.users.insert_one(new_user)
+                logging.info(
+                    "🎁 Created %s with %d bonus tokens",
+                    username,
+                    minimum_tokens,
+                )
+        except Exception as exc:
+            logging.error("Failed ensuring bonus tokens for %s: %s", username, exc)
+
 
 @api_router.post("/admin/cleanup-database")
 async def cleanup_database_for_production(admin_key: str):
@@ -1477,10 +1580,13 @@ logger = logging.getLogger(__name__)
 async def startup_event():
     """Initialize the application"""
     initialize_rooms()
-    
+
     # Start Solana payment monitoring
     await payment_monitor.start_monitoring()
-    
+
+    # Ensure community members have their guaranteed bonus balances
+    await ensure_bonus_token_users()
+
     logging.info("🎰 Casino Battle Royale API started!")
     logging.info(f"🏠 Active rooms: {len(active_rooms)}")
     logging.info(f"💳 Solana monitoring: {'Enabled' if CASINO_WALLET_ADDRESS != 'YourWalletAddressHere12345678901234567890123456789' else 'Disabled (set CASINO_WALLET_ADDRESS)'}")
