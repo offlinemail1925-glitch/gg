@@ -1,5 +1,7 @@
 # Casino Web App with Telegram Authentication
 
+> Looking for a quick summary? See the [README companion overview](docs/README_companion.md) for a section-by-section snapshot you can review in real time.
+
 A web-based Progressive Web App (PWA) casino application with Telegram authentication and Solana token integration.
 
 ## Features
